@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""
+aprs_smartbeacon.py
+--------------------
+SmartBeaconing APRS-IS tracker for Teltonika RUTX50 (RutOS).
+
+Reads the router's internal GPS via the built-in `gpsctl` CLI tool and
+sends position reports to APRS-IS using a variable beacon rate (the
+classic "SmartBeaconing" approach: beacon often while moving fast or
+turning a corner, rarely while slow or stationary).
+
+No third-party Python packages required - only the standard library,
+so it runs on the minimal python3-light package available through
+RutOS's Package Manager.
+
+Author: written for Erik / OH2LAK
+"""
+
+import argparse
+import logging
+import math
+import os
+import socket
+import subprocess
+import sys
+import time
+
+DEFAULT_CONFIG_PATH = "/etc/aprs_smartbeacon/config.conf"
+
+# ---------------------------------------------------------------------
+# Config handling (plain KEY=VALUE file, no extra modules required)
+# ---------------------------------------------------------------------
+
+CONFIG_SCHEMA = {
+    "CALLSIGN": str,
+    "PASSCODE": str,
+    "SYMBOL_TABLE": str,
+    "SYMBOL_CODE": str,
+    "COMMENT": str,
+    "SERVER": str,
+    "PORT": int,
+    "POLL_INTERVAL": float,
+    "GPSCTL_PATH": str,
+    "LOW_SPEED_KMH": float,
+    "HIGH_SPEED_KMH": float,
+    "SLOW_RATE_S": float,
+    "FAST_RATE_S": float,
+    "TURN_THRESHOLD_DEG": float,
+    "TURN_SLOPE": float,
+    "MIN_TURN_TIME_S": float,
+    "MIN_BEACON_INTERVAL_S": float,
+    "LOG_FILE": str,
+    "LOG_LEVEL": str,
+    "INCLUDE_ALTITUDE": int,
+    "STATIC_LAT": str,
+    "STATIC_LON": str,
+}
+
+DEFAULTS = {
+    "CALLSIGN": "N0CALL-9",
+    "PASSCODE": "",
+    "SYMBOL_TABLE": "/",
+    "SYMBOL_CODE": ">",
+    "COMMENT": "RUTX50 SmartBeacon",
+    "SERVER": "rotate.aprs2.net",
+    "PORT": 14580,
+    "POLL_INTERVAL": 5,
+    "GPSCTL_PATH": "gpsctl",
+    "LOW_SPEED_KMH": 4,
+    "HIGH_SPEED_KMH": 90,
+    "SLOW_RATE_S": 1800,
+    "FAST_RATE_S": 60,
+    "TURN_THRESHOLD_DEG": 25,
+    "TURN_SLOPE": 410,
+    "MIN_TURN_TIME_S": 15,
+    "MIN_BEACON_INTERVAL_S": 20,
+    "LOG_FILE": "/var/log/aprs_smartbeacon.log",
+    "LOG_LEVEL": "INFO",
+    "INCLUDE_ALTITUDE": 1,
+    "STATIC_LAT": "",
+    "STATIC_LON": "",
+}
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    if not os.path.exists(path):
+        logging.warning("Config file %s not found, using built-in defaults", path)
+        return cfg
+    with open(path, "r") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if key not in CONFIG_SCHEMA:
+                continue
+            caster = CONFIG_SCHEMA[key]
+            if value == "":
+                cfg[key] = "" if caster is str else cfg.get(key, DEFAULTS.get(key))
+                continue
+            try:
+                cfg[key] = caster(value)
+            except ValueError:
+                logging.warning("Could not parse %s=%s, keeping default", key, value)
+    return cfg
+
+
+# ---------------------------------------------------------------------
+# APRS-IS passcode (the standard public checksum algorithm used by
+# aprs.org and every common APRS client/tool to self-generate a
+# passcode for a given callsign).
+# ---------------------------------------------------------------------
+
+def aprs_passcode(callsign):
+    call = callsign.split("-")[0].upper()
+    code = 0x73E2
+    for i, ch in enumerate(call):
+        shift = 8 if (i % 2 == 0) else 0
+        code ^= ord(ch) << shift
+    return code & 0x7FFF
+
+
+# ---------------------------------------------------------------------
+# GPS access via gpsctl
+# ---------------------------------------------------------------------
+
+def _gpsctl(gpsctl_path, flag, timeout=5):
+    try:
+        out = subprocess.run(
+            [gpsctl_path, flag],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return out.stdout.strip()
+    except Exception as exc:  # noqa: BLE001 - we want any failure to degrade gracefully
+        logging.debug("gpsctl %s failed: %s", flag, exc)
+        return ""
+
+
+def read_gps_fix(gpsctl_path):
+    """Return a dict with the current GPS fix, or None if no usable fix."""
+    raw_lat = _gpsctl(gpsctl_path, "-i")
+    raw_lon = _gpsctl(gpsctl_path, "-x")
+    raw_speed = _gpsctl(gpsctl_path, "-S")  # --speedkn: speed over ground in knots
+    raw_status = _gpsctl(gpsctl_path, "-s")
+    raw_alt = _gpsctl(gpsctl_path, "-a")
+    raw_acc = _gpsctl(gpsctl_path, "-u")
+    raw_course = _gpsctl(gpsctl_path, "-r")  # --tmgtrue: track made good (degrees True)
+
+    try:
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+    except ValueError:
+        logging.debug("No numeric lat/lon from gpsctl (lat=%r lon=%r)", raw_lat, raw_lon)
+        return None
+
+    if lat == 0.0 and lon == 0.0:
+        return None
+
+    fix_ok = raw_status.strip().lower() in ("1", "true", "yes", "ok", "valid", "fixed")
+
+    try:
+        speed_kn = float(raw_speed)
+    except ValueError:
+        speed_kn = 0.0
+
+    try:
+        alt_m = float(raw_alt)
+    except ValueError:
+        alt_m = None
+
+    try:
+        accuracy = float(raw_acc)
+    except ValueError:
+        accuracy = None
+
+    try:
+        gps_course = float(raw_course)
+        if gps_course < 0 or gps_course >= 360:
+            gps_course = None
+    except (ValueError, TypeError):
+        gps_course = None
+
+    return {
+        "lat": lat,
+        "lon": lon,
+        "speed_kn": speed_kn,   # gpsctl -S returns knots directly
+        "fix": fix_ok,
+        "alt_m": alt_m,
+        "accuracy": accuracy,
+        "time": time.time(),
+        "raw_status": raw_status,
+        "gps_course": gps_course,
+    }
+
+
+def diagnose_gps(gpsctl_path):
+    print("Raw gpsctl output (run this once on the real router to confirm the")
+    print("output format for your firmware before relying on it as a service):\n")
+    for flag, label in [
+        ("-i", "latitude"),
+        ("-x", "longitude"),
+        ("-S", "speed (knots, --speedkn)"),
+        ("-v", "speed (km/h, --speed, for reference)"),
+        ("-s", "fix status"),
+        ("-a", "altitude"),
+        ("-u", "accuracy"),
+        ("-r", "track made good true (--tmgtrue, used for course)"),
+        ("-g", "angle (--angle, not used)"),
+        ("-e", "datetime"),
+    ]:
+        val = _gpsctl(gpsctl_path, flag)
+        print(f"  gpsctl {flag:<3} ({label:35s}) -> {val!r}")
+    print()
+    fix = read_gps_fix(gpsctl_path)
+    print("Parsed fix:", fix)
+
+
+# ---------------------------------------------------------------------
+# Bearing / heading
+# ---------------------------------------------------------------------
+
+def bearing_deg(lat1, lon1, lat2, lon2):
+    """Initial great-circle bearing from point 1 to point 2, in degrees (0-360)."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    y = math.sin(dlambda) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
+    theta = math.atan2(y, x)
+    return (math.degrees(theta) + 360.0) % 360.0
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    r = 6371000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def heading_delta(a, b):
+    """Smallest absolute angular difference between two headings, in degrees."""
+    d = abs(a - b) % 360.0
+    return d if d <= 180.0 else 360.0 - d
+
+
+# ---------------------------------------------------------------------
+# SmartBeaconing decision logic
+# ---------------------------------------------------------------------
+
+class SmartBeacon:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.last_beacon_time = 0.0
+        self.last_beacon_heading = None
+
+    def desired_rate(self, speed_kmh):
+        low = self.cfg["LOW_SPEED_KMH"]
+        high = self.cfg["HIGH_SPEED_KMH"]
+        slow_rate = self.cfg["SLOW_RATE_S"]
+        fast_rate = self.cfg["FAST_RATE_S"]
+        if speed_kmh <= low:
+            return slow_rate
+        if speed_kmh >= high:
+            return fast_rate
+        # interpolate: rate shrinks as speed grows
+        rate = fast_rate * (high / speed_kmh)
+        return min(slow_rate, max(fast_rate, rate))
+
+    def corner_threshold(self, speed_kmh):
+        # Classic SmartBeaconing formula: threshold = turn_min + turn_slope/speed.
+        # At low speed the slope term dominates (large threshold -> corner
+        # beaconing effectively disabled, rely on the slow-rate timer instead).
+        # At high speed the threshold relaxes down towards TURN_THRESHOLD_DEG.
+        if speed_kmh <= 0.5:
+            return 180.0
+        threshold = self.cfg["TURN_THRESHOLD_DEG"] + (self.cfg["TURN_SLOPE"] / speed_kmh)
+        return min(180.0, threshold)
+
+    def should_beacon(self, now, speed_kmh, heading):
+        since_last = now - self.last_beacon_time
+        if since_last < self.cfg["MIN_BEACON_INTERVAL_S"]:
+            return False, "min_interval_floor"
+
+        rate = self.desired_rate(speed_kmh)
+        if since_last >= rate:
+            return True, "time"
+
+        if (
+            heading is not None
+            and self.last_beacon_heading is not None
+            and since_last >= self.cfg["MIN_TURN_TIME_S"]
+        ):
+            turn = heading_delta(heading, self.last_beacon_heading)
+            if turn >= self.corner_threshold(speed_kmh):
+                return True, "corner"
+
+        return False, "wait"
+
+    def mark_sent(self, now, heading):
+        self.last_beacon_time = now
+        if heading is not None:
+            self.last_beacon_heading = heading
+
+
+# ---------------------------------------------------------------------
+# APRS packet construction
+# ---------------------------------------------------------------------
+
+def deg_to_aprs_lat(lat):
+    hemi = "N" if lat >= 0 else "S"
+    lat = abs(lat)
+    degrees = int(lat)
+    minutes = (lat - degrees) * 60.0
+    return f"{degrees:02d}{minutes:05.2f}{hemi}"
+
+
+def deg_to_aprs_lon(lon):
+    hemi = "E" if lon >= 0 else "W"
+    lon = abs(lon)
+    degrees = int(lon)
+    minutes = (lon - degrees) * 60.0
+    return f"{degrees:03d}{minutes:05.2f}{hemi}"
+
+
+def build_position_packet(cfg, fix, heading):
+    callsign = cfg["CALLSIGN"]
+    lat_str = deg_to_aprs_lat(fix["lat"])
+    lon_str = deg_to_aprs_lon(fix["lon"])
+    sym_table = cfg["SYMBOL_TABLE"] or "/"
+    sym_code = cfg["SYMBOL_CODE"] or ">"
+
+    course = int(round(heading)) if heading is not None else 0
+    speed_kn = int(round(fix.get("speed_kn") or 0.0))  # already in knots from gpsctl -S
+    course_speed = f"{course % 360:03d}/{max(0, min(999, speed_kn)):03d}"
+
+    comment = cfg.get("COMMENT", "")
+    if cfg.get("INCLUDE_ALTITUDE") and fix.get("alt_m") is not None:
+        alt_ft = int(round(fix["alt_m"] * 3.28084))
+        comment = f"/A={max(0, min(999999, alt_ft)):06d}{comment}"
+
+    body = f"!{lat_str}{sym_table}{lon_str}{sym_code}{course_speed}{comment}"
+    packet = f"{callsign}>APRS,TCPIP*:{body}"
+    return packet
+
+
+# ---------------------------------------------------------------------
+# APRS-IS connection
+# ---------------------------------------------------------------------
+
+class AprsIsConnection:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.sock = None
+
+    def connect(self):
+        self.close()
+        server = self.cfg["SERVER"]
+        port = self.cfg["PORT"]
+        logging.info("Connecting to APRS-IS %s:%s", server, port)
+        try:
+            sock = socket.create_connection((server, port), timeout=15)
+        except OSError as exc:
+            logging.error("TCP connect to %s:%s failed: %s", server, port, exc)
+            raise
+        sock.settimeout(15)
+        self.sock = sock
+        self._file = sock.makefile("r", encoding="ascii", errors="ignore")
+
+        passcode = self.cfg.get("PASSCODE") or ""
+        if not str(passcode).strip():
+            passcode = str(aprs_passcode(self.cfg["CALLSIGN"]))
+            logging.info("Auto-calculated passcode for %s: %s", self.cfg["CALLSIGN"], passcode)
+
+        # Read banner (first line from server)
+        try:
+            banner = self._file.readline().strip()
+            logging.info("APRS-IS banner: %s", banner)
+        except socket.timeout:
+            logging.warning("No banner received from APRS-IS server")
+
+        # Send login
+        login = f"user {self.cfg['CALLSIGN']} pass {passcode} vers RUTX50-SmartBeacon 1.0\r\n"
+        logging.debug("Sending login: %s", login.strip())
+        try:
+            self.sock.sendall(login.encode("ascii", "ignore"))
+        except OSError as exc:
+            logging.error("Failed to send login: %s", exc)
+            raise
+
+        # Read logresp (second line from server - confirms verified/unverified)
+        try:
+            logresp = self._file.readline().strip()
+            logging.info("APRS-IS logresp: %s", logresp)
+            if "unverified" in logresp.lower():
+                self.close()
+                raise ValueError(
+                    f"APRS-IS login UNVERIFIED for {self.cfg['CALLSIGN']} - "
+                    f"check PASSCODE in config.conf "
+                    f"(correct passcode for this callsign: {aprs_passcode(self.cfg['CALLSIGN'])})"
+                )
+            elif "verified" in logresp.lower():
+                logging.info("APRS-IS login verified OK for %s", self.cfg["CALLSIGN"])
+            else:
+                logging.warning("Unexpected logresp (no 'verified'/'unverified'): %s", logresp)
+        except socket.timeout:
+            logging.warning("No logresp received from APRS-IS server")
+
+    def send_packet(self, packet):
+        if self.sock is None:
+            self.connect()
+        try:
+            self.sock.sendall((packet + "\r\n").encode("ascii", "ignore"))
+            logging.info("Sent: %s", packet)
+        except OSError as exc:
+            logging.warning("Send failed (%s), reconnecting once", exc)
+            self.connect()  # raises ValueError if unverified
+            self.sock.sendall((packet + "\r\n").encode("ascii", "ignore"))
+            logging.info("Sent (after reconnect): %s", packet)
+
+    def close(self):
+        if hasattr(self, "_file") and self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            self._file = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+# ---------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------
+
+def setup_logging(cfg):
+    level = getattr(logging, str(cfg.get("LOG_LEVEL", "INFO")).upper(), logging.INFO)
+    handlers = [logging.StreamHandler(sys.stdout)]
+    log_file = cfg.get("LOG_FILE")
+    if log_file:
+        try:
+            handlers.append(logging.FileHandler(log_file))
+        except OSError as exc:
+            print(f"Could not open log file {log_file}: {exc}", file=sys.stderr)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+    )
+
+
+def run(cfg, dry_run=False, once=False):
+    smart = SmartBeacon(cfg)
+    conn = None if dry_run else AprsIsConnection(cfg)
+    prev_fix = None
+
+    static_lat = cfg.get("STATIC_LAT") or ""
+    static_lon = cfg.get("STATIC_LON") or ""
+    use_static = bool(str(static_lat).strip()) and bool(str(static_lon).strip())
+
+    while True:
+        if use_static:
+            fix = {
+                "lat": float(static_lat),
+                "lon": float(static_lon),
+                "speed_kn": 0.0,
+                "fix": True,
+                "alt_m": None,
+                "accuracy": None,
+                "time": time.time(),
+            }
+        else:
+            fix = read_gps_fix(cfg["GPSCTL_PATH"])
+
+        if fix is None or not fix.get("fix", True):
+            logging.warning("No valid GPS fix this cycle, skipping")
+            prev_fix = None
+        else:
+            heading = None
+            if prev_fix is not None:
+                moved_m = haversine_m(prev_fix["lat"], prev_fix["lon"], fix["lat"], fix["lon"])
+                if moved_m >= 3.0:
+                    heading = bearing_deg(prev_fix["lat"], prev_fix["lon"], fix["lat"], fix["lon"])
+                else:
+                    heading = smart.last_beacon_heading
+            # Fallback: use GPS-reported course when we have no calculated heading
+            if heading is None and fix.get("gps_course") is not None:
+                heading = fix["gps_course"]
+                logging.debug("Using GPS-reported course %.1f (no calculated heading yet)", heading)
+
+            speed_kmh = (fix.get("speed_kn") or 0.0) * 1.852
+            now = time.time()
+            send, reason = smart.should_beacon(now, speed_kmh, heading)
+            logging.debug(
+                "fix=%.5f,%.5f speed=%.1fkm/h heading=%s -> beacon=%s (%s)",
+                fix["lat"], fix["lon"], speed_kmh, heading, send, reason,
+            )
+
+            if send:
+                packet = build_position_packet(cfg, fix, heading)
+                if dry_run:
+                    print(packet)
+                else:
+                    try:
+                        conn.send_packet(packet)
+                        logging.info("Sent (%s): %s", reason, packet)
+                        smart.mark_sent(now, heading)
+                    except Exception as exc:  # noqa: BLE001
+                        logging.error("Failed to send beacon: %s", exc)
+
+            prev_fix = fix
+
+        if once:
+            break
+        time.sleep(max(1.0, cfg["POLL_INTERVAL"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="SmartBeaconing APRS-IS tracker for RUTX50")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Path to config.conf")
+    parser.add_argument("--diagnose", action="store_true", help="Print raw gpsctl output and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Build packets but never send to APRS-IS")
+    parser.add_argument("--once", action="store_true", help="Run a single poll/decide cycle then exit")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    setup_logging(cfg)
+
+    if args.diagnose:
+        diagnose_gps(cfg["GPSCTL_PATH"])
+        return
+
+    if cfg["CALLSIGN"] == DEFAULTS["CALLSIGN"]:
+        logging.warning(
+            "CALLSIGN is still the placeholder %s - edit %s before going on the air!",
+            DEFAULTS["CALLSIGN"], args.config,
+        )
+
+    try:
+        run(cfg, dry_run=args.dry_run, once=args.once)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
