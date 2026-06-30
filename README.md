@@ -100,6 +100,11 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 | `LOG_FILE` | `/var/log/aprs_smartbeacon.log` | Log file path |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, or `WARNING` |
 | `STATIC_LAT` / `STATIC_LON` | *(empty)* | Fixed test position (skips gpsctl) |
+| `TELEMETRY_ENABLED` | `0` | Send LTE/5G stats as APRS telemetry (1/0) — see below |
+| `GSMCTL_PATH` | `gsmctl` | Path to the gsmctl binary |
+| `TELEMETRY_INTERVAL_S` | `300` | How often to send a telemetry data packet |
+| `TELEMETRY_DEFS_INTERVAL_S` | `21600` | How often to (re-)send PARM/UNIT/EQNS definitions |
+| `TELEMETRY_SEQ_FILE` | `/etc/aprs_smartbeacon/telemetry_seq` | Where the telemetry sequence number is persisted — see below |
 
 ### Presets for different use cases
 
@@ -122,9 +127,56 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 
 Full symbol chart: [aprs.org/symbols](http://www.aprs.org/symbols.html)
 
+## LTE/5G telemetry (optional)
+
+The tracker can also send LTE/5G modem stats - RSRP, RSRQ, SINR, modem temperature, and 5G/5G-SA flags - as standard **APRS telemetry**, independent of and alongside the position beacons. This shows up as a graphable "Telemetry" tab on [aprs.fi](https://aprs.fi) and in most APRS client software, without any custom decoding needed on the receiving end.
+
+To enable, set in `config.conf`:
+```
+TELEMETRY_ENABLED=1
+GSMCTL_PATH=gsmctl
+TELEMETRY_INTERVAL_S=300
+```
+
+How it works: real-world values (e.g. RSRP in dBm) don't fit in APRS telemetry's single-byte (0-255) channels, so each value is shifted into range with a fixed offset, and a one-time `EQNS` definition packet tells the receiving client how to shift it back for display. You don't need to do anything for this - it's automatic. The definition packets (`PARM`/`UNIT`/`EQNS`) are sent once at startup and then re-sent periodically (default every 6h, `TELEMETRY_DEFS_INTERVAL_S`) so new viewers can still decode the channels.
+
+| Channel | Value | Range |
+|---|---|---|
+| 1 | RSRP (dBm) | -140 to -44 |
+| 2 | RSRQ (dB) | -20 to 0 |
+| 3 | SINR (dB) | -20 to 30 |
+| 4 | Modem temperature (°C) | -40 to 120 |
+| 5 | unused | - |
+| bit 0 | On 5G (NSA or SA) | 0/1 |
+| bit 1 | On 5G-SA specifically | 0/1 |
+
+The operator name and MCC/MNC (e.g. "Tele2 24412") are appended as free text after the digital bitfield - this is allowed by the APRS telemetry spec for exactly this purpose, since text doesn't fit into the fixed numeric channels. It shows up in aprs.fi's raw packet view and in any client that displays telemetry comments.
+
+Requires `gsmctl` (built into RutOS) - if the modem is briefly unreachable, that cycle's telemetry is simply skipped and logged, never crashes the tracker.
+
+### Telemetry sequence file
+
+Each telemetry data packet carries a sequence number (`T#000`, `T#001`, ... wrapping back to `T#000` after `T#999`). aprs.fi and other clients track recently-seen sequence numbers per station and reject repeats as a "Duplicate telemetry sequence" warning - so the counter needs to survive service restarts, not reset to 0 every time.
+
+This is handled automatically: the current sequence number is written to `TELEMETRY_SEQ_FILE` (default `/etc/aprs_smartbeacon/telemetry_seq`) after every telemetry packet sent, and read back on startup. `/etc` is on persistent overlay storage on RutOS, so this survives reboots too.
+
+The file format is intentionally trivial - just the plain decimal number, no newline needed:
+```sh
+cat /etc/aprs_smartbeacon/telemetry_seq
+# e.g.: 42
+```
+
+You normally never need to touch this file. If you ever do want to manually set/reset it (e.g. after restoring a config backup, to avoid replaying an old sequence number aprs.fi has already seen), set it to the **next** number to send - i.e. one higher than the last `T#nnn` you saw in the log/aprs.fi, not the same number:
+```sh
+# if the last packet sent was T#004, set this to 5 (not 4 - that would
+# resend the same number and aprs.fi will flag it as a duplicate)
+echo -n "5" > /etc/aprs_smartbeacon/telemetry_seq
+```
+A missing or corrupt file is treated the same as `0` - the tracker never crashes because of it.
+
 ## Startup delay
 
-RutOS starts services early in the boot sequence, before the mobile data connection is established. The installer sets up a 30-second startup delay (`start.sh` wrapper) so the tracker waits for the network before attempting to connect to APRS-IS. If your router takes longer to connect, increase the `sleep` value in `/etc/aprs_smartbeacon/start.sh`.
+RutOS starts services early in the boot sequence, before the mobile data connection is established. `install.sh` sets up a `start.sh` wrapper with a 30-second startup delay, so the tracker waits for the network before attempting to connect to APRS-IS - without this it crashes immediately and procd gives up after 6 rapid restarts ("crash loop" in `logread`). If your router takes longer to connect, increase the `sleep` value in `/etc/aprs_smartbeacon/start.sh` and restart the service.
 
 ## Notes
 

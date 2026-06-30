@@ -54,6 +54,11 @@ CONFIG_SCHEMA = {
     "INCLUDE_ALTITUDE": int,
     "STATIC_LAT": str,
     "STATIC_LON": str,
+    "TELEMETRY_ENABLED": int,
+    "GSMCTL_PATH": str,
+    "TELEMETRY_INTERVAL_S": float,
+    "TELEMETRY_DEFS_INTERVAL_S": float,
+    "TELEMETRY_SEQ_FILE": str,
 }
 
 DEFAULTS = {
@@ -79,6 +84,11 @@ DEFAULTS = {
     "INCLUDE_ALTITUDE": 1,
     "STATIC_LAT": "",
     "STATIC_LON": "",
+    "TELEMETRY_ENABLED": 0,
+    "GSMCTL_PATH": "gsmctl",
+    "TELEMETRY_INTERVAL_S": 300,
+    "TELEMETRY_DEFS_INTERVAL_S": 21600,
+    "TELEMETRY_SEQ_FILE": "/etc/aprs_smartbeacon/telemetry_seq",
 }
 
 
@@ -123,6 +133,68 @@ def aprs_passcode(callsign):
         shift = 8 if (i % 2 == 0) else 0
         code ^= ord(ch) << shift
     return code & 0x7FFF
+
+
+# ---------------------------------------------------------------------
+# LTE/5G stats access via gsmctl (for telemetry)
+# ---------------------------------------------------------------------
+
+def _gsmctl(gsmctl_path, flag, timeout=5):
+    try:
+        out = subprocess.run(
+            [gsmctl_path, flag],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return out.stdout.strip()
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("gsmctl %s failed: %s", flag, exc)
+        return ""
+
+
+def _parse_kv_block(text):
+    """Parse lines like 'RSRP: -98' into a dict."""
+    out = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        out[key.strip().upper()] = val.strip()
+    return out
+
+
+def collect_lte_stats(gsmctl_path):
+    """Read a small set of LTE/5G stats for telemetry. Returns dict with
+    possibly-None values - degrades gracefully if gsmctl/modem unavailable."""
+    conn_type = _gsmctl(gsmctl_path, "-t") or None
+    operator_name = _gsmctl(gsmctl_path, "-o") or None
+    operator_num = _gsmctl(gsmctl_path, "-f") or None
+    signal_block = _parse_kv_block(_gsmctl(gsmctl_path, "-q"))
+    raw_temp = _gsmctl(gsmctl_path, "-c")
+
+    def _f(key):
+        try:
+            return float(signal_block[key])
+        except (KeyError, ValueError):
+            return None
+
+    temp_c = None
+    try:
+        # gsmctl -c returns tenths of a degree C
+        temp_c = float(raw_temp) / 10.0
+    except (ValueError, TypeError):
+        pass
+
+    return {
+        "conn_type": conn_type,
+        "operator_name": operator_name,
+        "operator_num": operator_num,
+        "rsrp_dbm": _f("RSRP"),
+        "rsrq_db": _f("RSRQ"),
+        "sinr_db": _f("SINR"),
+        "temp_c": temp_c,
+    }
 
 
 # ---------------------------------------------------------------------
@@ -442,6 +514,122 @@ class AprsIsConnection:
 
 
 # ---------------------------------------------------------------------
+# APRS telemetry (LTE/5G stats as analog channels)
+#
+# APRS telemetry channels are transmitted as single bytes (0-255), so
+# each real-world value is mapped through a linear equation:
+#   actual = a*raw^2 + b*raw + c   (we only ever use b=1, a=0: actual = raw + c)
+# i.e. raw = actual - c. The receiving client (aprs.fi etc.) re-applies
+# the same equation (broadcast once via an EQNS message) to recover the
+# real value for display/graphing.
+#
+# Channels used here:
+#   1: RSRP (dBm)   range ~-140..-44   -> c=-140 (raw = dBm+140, 0..96)
+#   2: RSRQ (dB)    range ~-20..0      -> c=-20  (raw = dB+20,   0..20)
+#   3: SINR (dB)    range ~-20..30     -> c=-20  (raw = dB+20,   0..50)
+#   4: Temp (C)     range ~-40..120    -> c=-40  (raw = C+40,    0..160)
+#   5: unused (reserved, sent as 0)
+#   Digital bits: bit0 = is 5G (NSA or SA), bit1 = is 5G-SA specifically
+# ---------------------------------------------------------------------
+
+TELEMETRY_EQNS = {
+    "RSRP": (0, 1, -140),
+    "RSRQ": (0, 1, -20),
+    "SINR": (0, 1, -20),
+    "Temp": (0, 1, -40),
+}
+
+
+def _clamp_byte(v):
+    return max(0, min(255, int(round(v))))
+
+
+def load_telemetry_seq(path):
+    """Persisted telemetry sequence counter, so a restart doesn't reset
+    to T#000 (which aprs.fi and other clients reject as a duplicate if
+    they already saw that sequence number recently)."""
+    try:
+        with open(path, "r") as fh:
+            return int(fh.read().strip()) % 1000
+    except (OSError, ValueError):
+        return 0
+
+
+def save_telemetry_seq(path, seq):
+    try:
+        with open(path, "w") as fh:
+            fh.write(str(seq % 1000))
+    except OSError as exc:
+        logging.debug("Could not persist telemetry sequence to %s: %s", path, exc)
+
+
+def build_telemetry_data_packet(cfg, seq, stats):
+    """T#sequence,val1,val2,val3,val4,val5,bbbbbbbb"""
+    def raw(value, key):
+        if value is None:
+            return 0
+        _, _, c = TELEMETRY_EQNS[key]
+        return _clamp_byte(value - c)
+
+    v1 = raw(stats.get("rsrp_dbm"), "RSRP")
+    v2 = raw(stats.get("rsrq_db"), "RSRQ")
+    v3 = raw(stats.get("sinr_db"), "SINR")
+    v4 = raw(stats.get("temp_c"), "Temp")
+    v5 = 0
+
+    conn_type = (stats.get("conn_type") or "").upper()
+    is_5g = 1 if "5G" in conn_type else 0
+    is_5g_sa = 1 if "5G-SA" in conn_type or "SA" == conn_type else 0
+    bits = f"{is_5g}{is_5g_sa}000000"
+
+    seq = seq % 1000
+
+    # Free-text comment after the bitfield (allowed by the APRS telemetry
+    # spec): operator name + MCC/MNC, since those don't fit into a single
+    # 0-255 telemetry byte the way the numeric channels do.
+    comment_parts = []
+    if stats.get("operator_name"):
+        comment_parts.append(stats["operator_name"])
+    if stats.get("operator_num"):
+        comment_parts.append(stats["operator_num"])
+    comment = " ".join(comment_parts)
+
+    body = f"T#{seq:03d},{v1},{v2},{v3},{v4},{v5},{bits}"
+    if comment:
+        body = f"{body},{comment}"
+    return f"{cfg['CALLSIGN']}>APRS,TCPIP*:{body}"
+
+
+def build_telemetry_defs_packets(cfg):
+    """PARM/UNIT/EQNS messages - tell the receiving client what the
+    channels mean and how to decode them. Sent rarely (defaults to
+    every 6h) since they're only needed once per client/session."""
+    call = cfg["CALLSIGN"]
+    # Pad callsign to 9 chars as required by the APRS message spec
+    call_padded = f"{call:<9.9s}"
+
+    parm = f":{call_padded}:PARM.RSRP,RSRQ,SINR,Temp,unused,5G,5G-SA"
+    unit = f":{call_padded}:UNIT.dBm,dB,dB,C,n/a,5G,SA"
+    eqns_parts = []
+    for key in ("RSRP", "RSRQ", "SINR", "Temp"):
+        a, b, c = TELEMETRY_EQNS[key]
+        eqns_parts.append(f"{a},{b},{c}")
+    eqns = f":{call_padded}:EQNS.{','.join(eqns_parts)}"
+
+    # NOTE the explicit ":" before {parm}/{unit}/{eqns} below: this is the
+    # standard single TNC2 header/info delimiter (same as used for position
+    # packets). parm/unit/eqns themselves *also* start with ":" - that second
+    # colon is the APRS message-format data type identifier, not a delimiter.
+    # Both colons are required; APRS clients reject the packet as malformed
+    # without the first one (confirmed via aprs.fi raw packet log).
+    return [
+        f"{call}>APRS,TCPIP*:{parm}",
+        f"{call}>APRS,TCPIP*:{unit}",
+        f"{call}>APRS,TCPIP*:{eqns}",
+    ]
+
+
+# ---------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------
 
@@ -465,6 +653,11 @@ def run(cfg, dry_run=False, once=False):
     smart = SmartBeacon(cfg)
     conn = None if dry_run else AprsIsConnection(cfg)
     prev_fix = None
+
+    telemetry_enabled = bool(cfg.get("TELEMETRY_ENABLED"))
+    telemetry_seq = load_telemetry_seq(cfg["TELEMETRY_SEQ_FILE"]) if telemetry_enabled else 0
+    last_telemetry_sent = 0.0
+    last_defs_sent = 0.0
 
     static_lat = cfg.get("STATIC_LAT") or ""
     static_lon = cfg.get("STATIC_LON") or ""
@@ -521,6 +714,40 @@ def run(cfg, dry_run=False, once=False):
                         logging.error("Failed to send beacon: %s", exc)
 
             prev_fix = fix
+
+        # ---- Telemetry (LTE/5G stats), independent of position beacons ----
+        if telemetry_enabled:
+            now = time.time()
+
+            if now - last_defs_sent >= cfg["TELEMETRY_DEFS_INTERVAL_S"]:
+                defs_packets = build_telemetry_defs_packets(cfg)
+                if dry_run:
+                    for p in defs_packets:
+                        print(p)
+                else:
+                    try:
+                        for p in defs_packets:
+                            conn.send_packet(p)
+                        logging.info("Sent telemetry PARM/UNIT/EQNS definitions")
+                        last_defs_sent = now
+                    except Exception as exc:  # noqa: BLE001
+                        logging.error("Failed to send telemetry definitions: %s", exc)
+
+            if now - last_telemetry_sent >= cfg["TELEMETRY_INTERVAL_S"]:
+                stats = collect_lte_stats(cfg["GSMCTL_PATH"])
+                packet = build_telemetry_data_packet(cfg, telemetry_seq, stats)
+                if dry_run:
+                    print(packet)
+                else:
+                    try:
+                        conn.send_packet(packet)
+                        logging.info("Sent telemetry: %s (stats=%s)", packet, stats)
+                    except Exception as exc:  # noqa: BLE001
+                        logging.error("Failed to send telemetry: %s", exc)
+                telemetry_seq = (telemetry_seq + 1) % 1000
+                if not dry_run:
+                    save_telemetry_seq(cfg["TELEMETRY_SEQ_FILE"], telemetry_seq)
+                last_telemetry_sent = now
 
         if once:
             break

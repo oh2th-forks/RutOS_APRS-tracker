@@ -44,6 +44,19 @@ fi
 cp "$HERE/init.d/aprs_smartbeacon" "$INITD_PATH"
 chmod +x "$INITD_PATH"
 
+echo "==> Creating $INSTALL_DIR/start.sh (boot delay wrapper)"
+cat > "$INSTALL_DIR/start.sh" << 'STARTSH'
+#!/bin/sh
+# Wait for the network to come up before connecting to APRS-IS.
+# RutOS starts services before mobile data is established; without
+# this delay the script crashes immediately and procd gives up after
+# 6 rapid crashes (crash loop). Increase the sleep value below if your
+# router takes longer than 30s to get a data connection.
+sleep 30
+exec python3 /etc/aprs_smartbeacon/aprs_smartbeacon.py --config /etc/aprs_smartbeacon/config.conf
+STARTSH
+chmod +x "$INSTALL_DIR/start.sh"
+
 echo ""
 echo "==> Installed."
 echo ""
@@ -56,6 +69,7 @@ echo "       python3 $INSTALL_DIR/aprs_smartbeacon.py --config $INSTALL_DIR/conf
 echo "  3. Enable + start the service:"
 echo "       $INITD_PATH enable"
 echo "       $INITD_PATH start"
+echo "     (waits ~30s before actually starting - see start.sh)"
 echo "  4. Check it's alive:"
 echo "       logread | grep aprs_smartbeacon"
 echo "       tail -f /var/log/aprs_smartbeacon.log"
