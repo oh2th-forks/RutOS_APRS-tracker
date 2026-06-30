@@ -105,6 +105,7 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 | `TELEMETRY_INTERVAL_S` | `300` | How often to send a telemetry data packet |
 | `TELEMETRY_DEFS_INTERVAL_S` | `21600` | How often to (re-)send PARM/UNIT/EQNS definitions |
 | `TELEMETRY_SEQ_FILE` | `/etc/aprs_smartbeacon/telemetry_seq` | Where the telemetry sequence number is persisted — see below |
+| `OPERATOR_STATUS_COOLDOWN_S` | `60` | Minimum seconds between operator-change status packets — see below |
 
 ### Presets for different use cases
 
@@ -153,6 +154,12 @@ How it works: real-world values (e.g. RSRP in dBm) don't fit in APRS telemetry's
 The operator name and MCC/MNC (e.g. "Tele2 24412") are appended as free text after the digital bitfield - this is allowed by the APRS telemetry spec for exactly this purpose, since text doesn't fit into the fixed numeric channels. It shows up in aprs.fi's raw packet view and in any client that displays telemetry comments.
 
 Requires `gsmctl` (built into RutOS) - if the modem is briefly unreachable, that cycle's telemetry is simply skipped and logged, never crashes the tracker.
+
+### Operator status packets
+
+The current mobile operator name + MCC/MNC is also sent as its own plain APRS status packet (data type `>`, the same kind any station can send as a free-text status line) whenever it actually changes - e.g. roaming across a border. This is separate from telemetry: it's not a graphable channel, just a readable text update, visible in aprs.fi's station info / message history for OH2LAK-10.
+
+It's only sent on a real change, not every telemetry cycle, and `OPERATOR_STATUS_COOLDOWN_S` (default 60s) prevents it from firing repeatedly if the modem flaps between two towers near a border.
 
 ### Telemetry sequence file
 

@@ -59,6 +59,7 @@ CONFIG_SCHEMA = {
     "TELEMETRY_INTERVAL_S": float,
     "TELEMETRY_DEFS_INTERVAL_S": float,
     "TELEMETRY_SEQ_FILE": str,
+    "OPERATOR_STATUS_COOLDOWN_S": float,
 }
 
 DEFAULTS = {
@@ -89,6 +90,7 @@ DEFAULTS = {
     "TELEMETRY_INTERVAL_S": 300,
     "TELEMETRY_DEFS_INTERVAL_S": 21600,
     "TELEMETRY_SEQ_FILE": "/etc/aprs_smartbeacon/telemetry_seq",
+    "OPERATOR_STATUS_COOLDOWN_S": 60,
 }
 
 
@@ -563,6 +565,15 @@ def save_telemetry_seq(path, seq):
         logging.debug("Could not persist telemetry sequence to %s: %s", path, exc)
 
 
+def build_operator_status_packet(cfg, operator_key):
+    """A plain APRS status packet (data type '>') carrying the current
+    mobile operator name + MCC/MNC as free text. Sent only when the
+    operator changes, separate from position beacons and telemetry -
+    shows up in aprs.fi's station info / message history, not tied to
+    any numeric telemetry channel."""
+    return f"{cfg['CALLSIGN']}>APRS,TCPIP*:>{operator_key}"
+
+
 def build_telemetry_data_packet(cfg, seq, stats):
     """T#sequence,val1,val2,val3,val4,val5,bbbbbbbb"""
     def raw(value, key):
@@ -601,7 +612,7 @@ def build_telemetry_data_packet(cfg, seq, stats):
 
 
 def build_telemetry_defs_packets(cfg):
-    """PARM/UNIT/EQNS messages - tell the receiving client what the
+    """PARM/UNIT/EQNS/BITS messages - tell the receiving client what the
     channels mean and how to decode them. Sent rarely (defaults to
     every 6h) since they're only needed once per client/session."""
     call = cfg["CALLSIGN"]
@@ -614,18 +625,29 @@ def build_telemetry_defs_packets(cfg):
     for key in ("RSRP", "RSRQ", "SINR", "Temp"):
         a, b, c = TELEMETRY_EQNS[key]
         eqns_parts.append(f"{a},{b},{c}")
+    eqns_parts.append("0,1,0")  # channel 5 (Operator index): raw value as-is, no scaling
     eqns = f":{call_padded}:EQNS.{','.join(eqns_parts)}"
 
-    # NOTE the explicit ":" before {parm}/{unit}/{eqns} below: this is the
-    # standard single TNC2 header/info delimiter (same as used for position
-    # packets). parm/unit/eqns themselves *also* start with ":" - that second
-    # colon is the APRS message-format data type identifier, not a delimiter.
-    # Both colons are required; APRS clients reject the packet as malformed
-    # without the first one (confirmed via aprs.fi raw packet log).
+    # BITS definition: 8 sense characters (1 = bit's PARM label applies
+    # when set) followed by a project title. Without this, aprs.fi shows
+    # a generic "11111111" placeholder on the Telemetry definitions page
+    # instead of reflecting our actual two used bits - this is purely a
+    # one-time label, separate from the live 0/1 values sent in each T#
+    # data packet (those have always been correct).
+    bits_def = f":{call_padded}:BITS.11000000,RUTX50 LTE/5G"
+
+    # NOTE the explicit ":" before {parm}/{unit}/{eqns}/{bits_def} below:
+    # this is the standard single TNC2 header/info delimiter (same as used
+    # for position packets). parm/unit/eqns/bits_def themselves *also*
+    # start with ":" - that second colon is the APRS message-format data
+    # type identifier, not a delimiter. Both colons are required; APRS
+    # clients reject the packet as malformed without the first one
+    # (confirmed via aprs.fi raw packet log).
     return [
         f"{call}>APRS,TCPIP*:{parm}",
         f"{call}>APRS,TCPIP*:{unit}",
         f"{call}>APRS,TCPIP*:{eqns}",
+        f"{call}>APRS,TCPIP*:{bits_def}",
     ]
 
 
@@ -658,6 +680,8 @@ def run(cfg, dry_run=False, once=False):
     telemetry_seq = load_telemetry_seq(cfg["TELEMETRY_SEQ_FILE"]) if telemetry_enabled else 0
     last_telemetry_sent = 0.0
     last_defs_sent = 0.0
+    last_operator_status = ""
+    last_operator_status_sent = 0.0
 
     static_lat = cfg.get("STATIC_LAT") or ""
     static_lon = cfg.get("STATIC_LON") or ""
@@ -735,6 +759,7 @@ def run(cfg, dry_run=False, once=False):
 
             if now - last_telemetry_sent >= cfg["TELEMETRY_INTERVAL_S"]:
                 stats = collect_lte_stats(cfg["GSMCTL_PATH"])
+
                 packet = build_telemetry_data_packet(cfg, telemetry_seq, stats)
                 if dry_run:
                     print(packet)
@@ -748,6 +773,27 @@ def run(cfg, dry_run=False, once=False):
                 if not dry_run:
                     save_telemetry_seq(cfg["TELEMETRY_SEQ_FILE"], telemetry_seq)
                 last_telemetry_sent = now
+
+                # Operator name as a separate APRS status packet, sent only
+                # when it actually changes (e.g. crossing a border while
+                # roaming), with a cooldown so flapping between two towers
+                # at a border doesn't spam the channel.
+                operator_key = " ".join(
+                    p for p in (stats.get("operator_name"), stats.get("operator_num")) if p
+                )
+                cooldown_ok = (now - last_operator_status_sent) >= cfg["OPERATOR_STATUS_COOLDOWN_S"]
+                if operator_key and operator_key != last_operator_status and cooldown_ok:
+                    status_packet = build_operator_status_packet(cfg, operator_key)
+                    if dry_run:
+                        print(status_packet)
+                    else:
+                        try:
+                            conn.send_packet(status_packet)
+                            logging.info("Sent operator status: %s", status_packet)
+                        except Exception as exc:  # noqa: BLE001
+                            logging.error("Failed to send operator status: %s", exc)
+                    last_operator_status = operator_key
+                    last_operator_status_sent = now
 
         if once:
             break
