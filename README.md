@@ -85,6 +85,7 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 |---|---|---|
 | `CALLSIGN` | `N0CALL-9` | Your callsign-SSID. **Must be set.** |
 | `PASSCODE` | *(empty)* | APRS-IS passcode. Empty = auto-calculated. |
+| `DESTINATION` | `APZRUT` | APRS destination/device identifier — see below |
 | `SYMBOL_TABLE` | `/` | APRS symbol table (`/` = primary) |
 | `SYMBOL_CODE` | `>` | APRS symbol code (`>` = car) |
 | `COMMENT` | `RUTX50 SmartBeacon` | Free text appended to every packet |
@@ -114,6 +115,12 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 | Car / rover (default) | 4 | 90 | 1800 | 60 |
 | Hiking / on foot | 2 | 15 | 900 | 90 |
 | Boat | 2 | 40 | 1800 | 90 |
+
+### Device identifier (aprs.fi "Device" field)
+
+aprs.fi and other APRS clients show a "Device" line on the station info page - this comes from the AX.25 **destination** field in every packet (the part right after `>` in `OH2LAK-10>XXXXXX,TCPIP*:...`), not from anything in the position/comment data. aprs.org maintains an official list of these identifiers ("Tocalls"), one per piece of APRS software/hardware - sending the generic literal `APRS` (the old placeholder this tracker used to send) doesn't match anything on that list, so it shows up as "Unknown".
+
+The `APZxxx` block (3 letters/digits after `APZ`) is reserved by aprs.org specifically for experimental and homebrew software, exactly this use case - no registration needed. The default here is `DESTINATION=APZRUT`. If you fork this into something with wider distribution under its own name, consider applying for a real Tocall at [aprs.org](http://aprs.org/aprs11/tocalls.txt) instead - but for personal/small-scale use, `APZxxx` is the normal and expected choice.
 
 ### Common APRS symbols
 
@@ -151,7 +158,7 @@ How it works: real-world values (e.g. RSRP in dBm) don't fit in APRS telemetry's
 | bit 0 | On 5G (NSA or SA) | 0/1 |
 | bit 1 | On 5G-SA specifically | 0/1 |
 
-The operator name and MCC/MNC (e.g. "Tele2 24412") are appended as free text after the digital bitfield - this is allowed by the APRS telemetry spec for exactly this purpose, since text doesn't fit into the fixed numeric channels. It shows up in aprs.fi's raw packet view and in any client that displays telemetry comments.
+The operator name and MCC/MNC (e.g. "Tele2 244/12") are appended as free text after the digital bitfield - this is allowed by the APRS telemetry spec for exactly this purpose, since text doesn't fit into the fixed numeric channels. It shows up in aprs.fi's raw packet view and in any client that displays telemetry comments. MCC/MNC is formatted as `MCC/MNC` (e.g. `244/12`) rather than the raw concatenated digits `gsmctl -f` returns - MCC is always exactly 3 digits, so the split is unambiguous regardless of whether the MNC itself is 2 or 3 digits.
 
 Requires `gsmctl` (built into RutOS) - if the modem is briefly unreachable, that cycle's telemetry is simply skipped and logged, never crashes the tracker.
 

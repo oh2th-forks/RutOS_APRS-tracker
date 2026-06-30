@@ -34,6 +34,7 @@ DEFAULT_CONFIG_PATH = "/etc/aprs_smartbeacon/config.conf"
 CONFIG_SCHEMA = {
     "CALLSIGN": str,
     "PASSCODE": str,
+    "DESTINATION": str,
     "SYMBOL_TABLE": str,
     "SYMBOL_CODE": str,
     "COMMENT": str,
@@ -65,6 +66,7 @@ CONFIG_SCHEMA = {
 DEFAULTS = {
     "CALLSIGN": "N0CALL-9",
     "PASSCODE": "",
+    "DESTINATION": "APZRUT",
     "SYMBOL_TABLE": "/",
     "SYMBOL_CODE": ">",
     "COMMENT": "RUTX50 SmartBeacon",
@@ -149,7 +151,18 @@ def _gsmctl(gsmctl_path, flag, timeout=5):
             text=True,
             timeout=timeout,
         )
-        return out.stdout.strip()
+        text = out.stdout.strip()
+        if out.returncode != 0:
+            logging.debug("gsmctl %s exited %d: %s", flag, out.returncode, text or out.stderr.strip())
+            return ""
+        # Some firmware versions print a plain-text error message to
+        # stdout with exit code 0 (e.g. "ERROR: Couldn't retrieve data
+        # N/A") instead of failing properly - catch that here so it
+        # never gets treated as a real value (operator name, etc).
+        if text.upper().startswith("ERROR"):
+            logging.debug("gsmctl %s returned an error string: %s", flag, text)
+            return ""
+        return text
     except Exception as exc:  # noqa: BLE001
         logging.debug("gsmctl %s failed: %s", flag, exc)
         return ""
@@ -166,12 +179,28 @@ def _parse_kv_block(text):
     return out
 
 
+def format_mcc_mnc(operator_num):
+    """gsmctl -f returns MCC+MNC concatenated with no separator (e.g.
+    "23003" or "230030"). MCC is always exactly 3 digits by spec, so the
+    split point is never ambiguous regardless of whether the MNC itself
+    is 2 or 3 digits - the remainder after the first 3 characters is
+    always exactly the real MNC. Returns e.g. "230/03" or "230/030".
+    Falls back to the raw string unchanged if it doesn't look like a
+    plausible MCC+MNC (not all-digits, or too short)."""
+    if not operator_num:
+        return operator_num
+    digits = operator_num.strip()
+    if not digits.isdigit() or len(digits) < 4:
+        return operator_num
+    return f"{digits[:3]}/{digits[3:]}"
+
+
 def collect_lte_stats(gsmctl_path):
     """Read a small set of LTE/5G stats for telemetry. Returns dict with
     possibly-None values - degrades gracefully if gsmctl/modem unavailable."""
     conn_type = _gsmctl(gsmctl_path, "-t") or None
     operator_name = _gsmctl(gsmctl_path, "-o") or None
-    operator_num = _gsmctl(gsmctl_path, "-f") or None
+    operator_num = format_mcc_mnc(_gsmctl(gsmctl_path, "-f") or None)
     signal_block = _parse_kv_block(_gsmctl(gsmctl_path, "-q"))
     raw_temp = _gsmctl(gsmctl_path, "-c")
 
@@ -422,7 +451,8 @@ def build_position_packet(cfg, fix, heading):
         comment = f"/A={max(0, min(999999, alt_ft)):06d}{comment}"
 
     body = f"!{lat_str}{sym_table}{lon_str}{sym_code}{course_speed}{comment}"
-    packet = f"{callsign}>APRS,TCPIP*:{body}"
+    destination = cfg.get("DESTINATION") or "APRS"
+    packet = f"{callsign}>{destination},TCPIP*:{body}"
     return packet
 
 
@@ -571,7 +601,7 @@ def build_operator_status_packet(cfg, operator_key):
     operator changes, separate from position beacons and telemetry -
     shows up in aprs.fi's station info / message history, not tied to
     any numeric telemetry channel."""
-    return f"{cfg['CALLSIGN']}>APRS,TCPIP*:>{operator_key}"
+    return f"{cfg['CALLSIGN']}>{cfg.get('DESTINATION') or 'APRS'},TCPIP*:>{operator_key}"
 
 
 def build_telemetry_data_packet(cfg, seq, stats):
@@ -608,7 +638,7 @@ def build_telemetry_data_packet(cfg, seq, stats):
     body = f"T#{seq:03d},{v1},{v2},{v3},{v4},{v5},{bits}"
     if comment:
         body = f"{body},{comment}"
-    return f"{cfg['CALLSIGN']}>APRS,TCPIP*:{body}"
+    return f"{cfg['CALLSIGN']}>{cfg.get('DESTINATION') or 'APRS'},TCPIP*:{body}"
 
 
 def build_telemetry_defs_packets(cfg):
@@ -616,6 +646,7 @@ def build_telemetry_defs_packets(cfg):
     channels mean and how to decode them. Sent rarely (defaults to
     every 6h) since they're only needed once per client/session."""
     call = cfg["CALLSIGN"]
+    destination = cfg.get("DESTINATION") or "APRS"
     # Pad callsign to 9 chars as required by the APRS message spec
     call_padded = f"{call:<9.9s}"
 
@@ -644,10 +675,10 @@ def build_telemetry_defs_packets(cfg):
     # clients reject the packet as malformed without the first one
     # (confirmed via aprs.fi raw packet log).
     return [
-        f"{call}>APRS,TCPIP*:{parm}",
-        f"{call}>APRS,TCPIP*:{unit}",
-        f"{call}>APRS,TCPIP*:{eqns}",
-        f"{call}>APRS,TCPIP*:{bits_def}",
+        f"{call}>{destination},TCPIP*:{parm}",
+        f"{call}>{destination},TCPIP*:{unit}",
+        f"{call}>{destination},TCPIP*:{eqns}",
+        f"{call}>{destination},TCPIP*:{bits_def}",
     ]
 
 
