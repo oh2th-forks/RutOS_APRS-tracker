@@ -17,6 +17,7 @@ Author: written for Erik / OH2LAK
 """
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -576,6 +577,92 @@ def _clamp_byte(v):
     return max(0, min(255, int(round(v))))
 
 
+def get_router_model_name(api_path="/sbin/api", timeout=5):
+    """Return router model name via RutOS API, or None on failure."""
+    try:
+        out = subprocess.run(
+            [api_path, "GET", "/system/device/status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if out.returncode != 0:
+            logging.debug(
+                "%s GET /system/device/status exited %d: %s",
+                api_path,
+                out.returncode,
+                out.stdout.strip() or out.stderr.strip(),
+            )
+            return None
+
+        payload = json.loads(out.stdout)
+        model_name = (
+            payload.get("http_body", {})
+            .get("data", {})
+            .get("board", {})
+            .get("model", {})
+            .get("name")
+        )
+        if isinstance(model_name, str):
+            model_name = model_name.strip()
+            if model_name:
+                return model_name
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("Could not read router model name from %s: %s", api_path, exc)
+
+    return None
+
+
+def get_modem_capabilities(api_path="/sbin/api", timeout=5):
+    """Return basic modem capability flags from RutOS API, or None on failure."""
+    try:
+        out = subprocess.run(
+            [api_path, "GET", "/modems/status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if out.returncode != 0:
+            logging.debug(
+                "%s GET /modems/status exited %d: %s",
+                api_path,
+                out.returncode,
+                out.stdout.strip() or out.stderr.strip(),
+            )
+            return None
+
+        payload = json.loads(out.stdout)
+        modems = payload.get("http_body", {}).get("data", [])
+        if not isinstance(modems, list) or not modems:
+            return None
+
+        modem = next((m for m in modems if isinstance(m, dict) and m.get("primary")), None)
+        if modem is None:
+            modem = next((m for m in modems if isinstance(m, dict)), None)
+        if modem is None:
+            return None
+
+        conntype = str(modem.get("conntype") or "").upper()
+        ntype = str(modem.get("ntype") or "").upper()
+        service_modes = modem.get("service_modes")
+        mode_keys = []
+        if isinstance(service_modes, dict):
+            mode_keys = [str(k).upper() for k in service_modes.keys()]
+
+        has_5g = (
+            "5G" in conntype
+            or "NR" in conntype
+            or "5G" in ntype
+            or "NR" in ntype
+            or any("5G" in k or "NR" in k for k in mode_keys)
+        )
+
+        return {"has_5g": bool(has_5g)}
+    except Exception as exc:  # noqa: BLE001
+        logging.debug("Could not read modem capabilities from %s: %s", api_path, exc)
+        return None
+
+
 def load_telemetry_seq(path):
     """Persisted telemetry sequence counter, so a restart doesn't reset
     to T#000 (which aprs.fi and other clients reject as a duplicate if
@@ -604,7 +691,7 @@ def build_operator_status_packet(cfg, operator_key):
     return f"{cfg['CALLSIGN']}>{cfg.get('DESTINATION') or 'APRS'},TCPIP*:>{operator_key}"
 
 
-def build_telemetry_data_packet(cfg, seq, stats):
+def build_telemetry_data_packet(cfg, seq, stats, digital_profile="5g"):
     """T#sequence,val1,val2,val3,val4,val5,bbbbbbbb"""
     def raw(value, key):
         if value is None:
@@ -619,9 +706,14 @@ def build_telemetry_data_packet(cfg, seq, stats):
     v5 = 0
 
     conn_type = (stats.get("conn_type") or "").upper()
-    is_5g = 1 if "5G" in conn_type else 0
-    is_5g_sa = 1 if "5G-SA" in conn_type or "SA" == conn_type else 0
-    bits = f"{is_5g}{is_5g_sa}000000"
+    if digital_profile == "lte":
+        is_lte = 1 if ("LTE" in conn_type or "4G" in conn_type) else 0
+        is_lte_a = 1 if ("LTE-A" in conn_type or "4G+" in conn_type or "+" in conn_type) else 0
+        bits = f"{is_lte}{is_lte_a}000000"
+    else:
+        is_5g = 1 if "5G" in conn_type else 0
+        is_5g_sa = 1 if "5G-SA" in conn_type or "SA" == conn_type else 0
+        bits = f"{is_5g}{is_5g_sa}000000"
 
     seq = seq % 1000
 
@@ -641,7 +733,7 @@ def build_telemetry_data_packet(cfg, seq, stats):
     return f"{cfg['CALLSIGN']}>{cfg.get('DESTINATION') or 'APRS'},TCPIP*:{body}"
 
 
-def build_telemetry_defs_packets(cfg):
+def build_telemetry_defs_packets(cfg, device_name=None, digital_labels=("5G", "5G-SA")):
     """PARM/UNIT/EQNS/BITS messages - tell the receiving client what the
     channels mean and how to decode them. Sent rarely (defaults to
     every 6h) since they're only needed once per client/session."""
@@ -650,8 +742,9 @@ def build_telemetry_defs_packets(cfg):
     # Pad callsign to 9 chars as required by the APRS message spec
     call_padded = f"{call:<9.9s}"
 
-    parm = f":{call_padded}:PARM.RSRP,RSRQ,SINR,Temp,unused,5G,5G-SA"
-    unit = f":{call_padded}:UNIT.dBm,dB,dB,C,n/a,5G,SA"
+    bit1_label, bit2_label = digital_labels
+    parm = f":{call_padded}:PARM.RSRP,RSRQ,SINR,Temp,unused,{bit1_label},{bit2_label}"
+    unit = f":{call_padded}:UNIT.dBm,dB,dB,C,n/a,{bit1_label},{bit2_label}"
     eqns_parts = []
     for key in ("RSRP", "RSRQ", "SINR", "Temp"):
         a, b, c = TELEMETRY_EQNS[key]
@@ -665,7 +758,8 @@ def build_telemetry_defs_packets(cfg):
     # instead of reflecting our actual two used bits - this is purely a
     # one-time label, separate from the live 0/1 values sent in each T#
     # data packet (those have always been correct).
-    bits_def = f":{call_padded}:BITS.11000000,RUTX50 LTE/5G"
+    model_title = (device_name or "Router").replace(",", " ").strip()
+    bits_def = f":{call_padded}:BITS.11000000,{model_title}"
 
     # NOTE the explicit ":" before {parm}/{unit}/{eqns}/{bits_def} below:
     # this is the standard single TNC2 header/info delimiter (same as used
@@ -709,6 +803,22 @@ def run(cfg, dry_run=False, once=False):
 
     telemetry_enabled = bool(cfg.get("TELEMETRY_ENABLED"))
     telemetry_seq = load_telemetry_seq(cfg["TELEMETRY_SEQ_FILE"]) if telemetry_enabled else 0
+    router_model_name = get_router_model_name() if telemetry_enabled else None
+    modem_caps = get_modem_capabilities() if telemetry_enabled else None
+    telemetry_digital_profile = "5g"
+    telemetry_digital_labels = ("5G", "5G-SA")
+    if telemetry_enabled and modem_caps and not modem_caps.get("has_5g"):
+        telemetry_digital_profile = "lte"
+        telemetry_digital_labels = ("LTE", "LTE-A")
+    if telemetry_enabled and router_model_name:
+        logging.info("Detected router model for telemetry labels: %s", router_model_name)
+    if telemetry_enabled:
+        logging.info(
+            "Telemetry digital bits profile: %s (%s, %s)",
+            telemetry_digital_profile,
+            telemetry_digital_labels[0],
+            telemetry_digital_labels[1],
+        )
     last_telemetry_sent = 0.0
     last_defs_sent = 0.0
     last_operator_status = ""
@@ -775,7 +885,11 @@ def run(cfg, dry_run=False, once=False):
             now = time.time()
 
             if now - last_defs_sent >= cfg["TELEMETRY_DEFS_INTERVAL_S"]:
-                defs_packets = build_telemetry_defs_packets(cfg)
+                defs_packets = build_telemetry_defs_packets(
+                    cfg,
+                    router_model_name,
+                    telemetry_digital_labels,
+                )
                 if dry_run:
                     for p in defs_packets:
                         print(p)
@@ -791,7 +905,12 @@ def run(cfg, dry_run=False, once=False):
             if now - last_telemetry_sent >= cfg["TELEMETRY_INTERVAL_S"]:
                 stats = collect_lte_stats(cfg["GSMCTL_PATH"])
 
-                packet = build_telemetry_data_packet(cfg, telemetry_seq, stats)
+                packet = build_telemetry_data_packet(
+                    cfg,
+                    telemetry_seq,
+                    stats,
+                    telemetry_digital_profile,
+                )
                 if dry_run:
                     print(packet)
                 else:
