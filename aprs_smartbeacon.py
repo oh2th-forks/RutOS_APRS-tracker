@@ -19,6 +19,7 @@ Author: written for Erik / OH2LAK
 import argparse
 import json
 import logging
+import logging.handlers
 import math
 import os
 import socket
@@ -53,6 +54,8 @@ CONFIG_SCHEMA = {
     "MIN_BEACON_INTERVAL_S": float,
     "LOG_FILE": str,
     "LOG_LEVEL": str,
+    "LOG_MAX_BYTES": int,
+    "LOG_BACKUPS": int,
     "INCLUDE_ALTITUDE": int,
     "STATIC_LAT": str,
     "STATIC_LON": str,
@@ -85,6 +88,8 @@ DEFAULTS = {
     "MIN_BEACON_INTERVAL_S": 20,
     "LOG_FILE": "/var/log/aprs_smartbeacon.log",
     "LOG_LEVEL": "INFO",
+    "LOG_MAX_BYTES": 1000000,
+    "LOG_BACKUPS": 3,
     "INCLUDE_ALTITUDE": 1,
     "STATIC_LAT": "",
     "STATIC_LON": "",
@@ -519,7 +524,39 @@ class AprsIsConnection:
         except socket.timeout:
             logging.warning("No logresp received from APRS-IS server")
 
+    def drain(self):
+        """Read and discard what the server has sent since the last call.
+
+        APRS-IS keeps sending to a connected client (keepalive "#" lines
+        every ~20 s, and any filtered traffic). Unread, it fills the socket's
+        receive queue until the server can't deliver and resets the
+        connection. Reading it here also notices a connection the server
+        has closed, so the next send reconnects first instead of failing.
+        """
+        if self.sock is None:
+            return
+        try:
+            self.sock.setblocking(False)
+            while True:
+                try:
+                    data = self.sock.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    break
+                if not data:
+                    logging.warning("APRS-IS server closed the connection")
+                    self.close()
+                    return
+                for line in data.decode("ascii", "ignore").splitlines():
+                    if line.strip():
+                        logging.debug("APRS-IS: %s", line.strip())
+        except OSError as exc:
+            logging.warning("APRS-IS connection lost (%s)", exc)
+            self.close()
+            return
+        self.sock.settimeout(15)
+
     def send_packet(self, packet):
+        self.drain()
         if self.sock is None:
             self.connect()
         try:
@@ -786,7 +823,14 @@ def setup_logging(cfg):
     log_file = cfg.get("LOG_FILE")
     if log_file:
         try:
-            handlers.append(logging.FileHandler(log_file))
+            max_bytes = max(0, int(cfg.get("LOG_MAX_BYTES") or 0))
+            backups = max(0, int(cfg.get("LOG_BACKUPS") or 0))
+            if max_bytes and backups:
+                # Rotates to LOG_FILE.1 ... LOG_FILE.<LOG_BACKUPS>
+                handlers.append(logging.handlers.RotatingFileHandler(
+                    log_file, maxBytes=max_bytes, backupCount=backups))
+            else:
+                handlers.append(logging.FileHandler(log_file))
         except OSError as exc:
             print(f"Could not open log file {log_file}: {exc}", file=sys.stderr)
     logging.basicConfig(
@@ -916,7 +960,7 @@ def run(cfg, dry_run=False, once=False):
                 else:
                     try:
                         conn.send_packet(packet)
-                        logging.info("Sent telemetry: %s (stats=%s)", packet, stats)
+                        logging.debug("Telemetry stats: %s", stats)
                     except Exception as exc:  # noqa: BLE001
                         logging.error("Failed to send telemetry: %s", exc)
                 telemetry_seq = (telemetry_seq + 1) % 1000
@@ -939,7 +983,6 @@ def run(cfg, dry_run=False, once=False):
                     else:
                         try:
                             conn.send_packet(status_packet)
-                            logging.info("Sent operator status: %s", status_packet)
                         except Exception as exc:  # noqa: BLE001
                             logging.error("Failed to send operator status: %s", exc)
                     last_operator_status = operator_key
@@ -947,6 +990,8 @@ def run(cfg, dry_run=False, once=False):
 
         if once:
             break
+        if conn is not None:
+            conn.drain()
         time.sleep(max(1.0, cfg["POLL_INTERVAL"]))
 
 

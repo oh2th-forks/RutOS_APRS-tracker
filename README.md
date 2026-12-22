@@ -100,6 +100,8 @@ All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
 | `INCLUDE_ALTITUDE` | `1` | Append `/A=` altitude to packet (1/0) |
 | `LOG_FILE` | `/var/log/aprs_smartbeacon.log` | Log file path |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, or `WARNING` |
+| `LOG_MAX_BYTES` | `1000000` | Rotate the log at this size (bytes); 0 = never rotate |
+| `LOG_BACKUPS` | `3` | Old log files kept (`LOG_FILE.1` …); 0 = never rotate |
 | `STATIC_LAT` / `STATIC_LON` | *(empty)* | Fixed test position (skips gpsctl) |
 | `TELEMETRY_ENABLED` | `0` | Send LTE/5G stats as APRS telemetry (1/0) — see below |
 | `GSMCTL_PATH` | `gsmctl` | Path to the gsmctl binary |
