@@ -77,6 +77,82 @@ uninstall.sh              removes the service and script
    ```
    After a minute or two your callsign should appear on [aprs.fi](https://aprs.fi).
 
+## Installing on a USB stick instead
+
+A RutOS firmware update can reset the internal filesystem, and the default log
+in `/var/log` is in RAM. To keep the tracker, its log and its telemetry sequence
+number across both, run it from a USB stick instead of `install.sh`. The stick
+is mounted by its **volume label** at a fixed path, `/usr/local/mnt/usb`, from
+the RutOS custom script (RutOS's own mount point depends on the device).
+
+Don't run `install.sh` and don't enable `/etc/init.d/aprs_smartbeacon` in this
+setup: the tracker would then run twice.
+
+1. Copy the program and config to the stick (mounted by step 4, or by hand for now):
+   ```sh
+   mkdir -p /usr/local/mnt/usb/aprs_smartbeacon /usr/local/mnt/usb/logs
+   cp aprs_smartbeacon.py config.conf /usr/local/mnt/usb/aprs_smartbeacon/
+   chmod +x /usr/local/mnt/usb/aprs_smartbeacon/aprs_smartbeacon.py
+   ```
+
+2. In `/usr/local/mnt/usb/aprs_smartbeacon/config.conf`, set your callsign as in
+   [Installation](#installation), and put the log and the sequence file on the stick:
+   ```
+   LOG_FILE=/usr/local/mnt/usb/logs/aprs_smartbeacon.log
+   TELEMETRY_SEQ_FILE=/usr/local/mnt/usb/aprs_smartbeacon/telemetry_seq
+   ```
+
+3. Create the start wrapper, with the same 30-second wait for mobile data as
+   `install.sh` makes (see [Startup delay](#startup-delay)):
+   ```sh
+   cat > /usr/local/mnt/usb/aprs_smartbeacon/start.sh << 'EOF'
+   #!/bin/sh
+   sleep 30
+   exec python3 /usr/local/mnt/usb/aprs_smartbeacon/aprs_smartbeacon.py --config /usr/local/mnt/usb/aprs_smartbeacon/config.conf
+   EOF
+   chmod +x /usr/local/mnt/usb/aprs_smartbeacon/start.sh
+   ```
+
+4. Start it at boot from **System → Maintenance → Custom Scripts** (stored as
+   `/etc/rc.local`, kept over firmware updates). Replace its contents with this,
+   setting `USB_LABEL` to your stick's volume label:
+   ```sh
+   #!/bin/sh
+   USB_LABEL="MYSTICK"
+   USB_MOUNT="/usr/local/mnt/usb"
+   LOG="/tmp/custom_script.log"
+
+   DEV=$(block info | grep "LABEL=\"$USB_LABEL\"" | cut -d: -f1)
+   [ -n "$DEV" ] || { echo "[$(date)] USB $USB_LABEL not found" >> "$LOG"; exit 0; }
+   CUR=$(mount | grep "^$DEV " | awk '{print $3}')
+   if [ "$CUR" != "$USB_MOUNT" ]; then
+       [ -n "$CUR" ] && umount "$DEV"
+       mkdir -p "$USB_MOUNT" && mount "$DEV" "$USB_MOUNT" >> "$LOG" 2>&1
+   fi
+   mount | grep -q " $USB_MOUNT " || { echo "[$(date)] USB mount failed" >> "$LOG"; exit 0; }
+
+   if [ -f "$USB_MOUNT/aprs_smartbeacon/start.sh" ]; then
+       sh "$USB_MOUNT/aprs_smartbeacon/start.sh" > /dev/null 2>> "$LOG" &
+   fi
+
+   exit 0
+   ```
+   Other programs on the same stick, such as
+   [ble2mqtt-rutos](https://github.com/oh2th/ble2mqtt-rutos), start from the
+   same script after the mount, each in the background.
+
+5. Test with `--dry-run --once` as above (with `--config
+   /usr/local/mnt/usb/aprs_smartbeacon/config.conf`), then start it without
+   rebooting:
+   ```sh
+   ( sh /usr/local/mnt/usb/aprs_smartbeacon/start.sh > /dev/null 2>> /tmp/custom_script.log < /dev/null & )
+   tail -f /usr/local/mnt/usb/logs/aprs_smartbeacon.log
+   ```
+   RutOS has neither `nohup` nor `setsid`; the subshell keeps the tracker
+   running after you log out. To stop it, `kill` its python process. To update
+   it, copy the new `aprs_smartbeacon.py` over the old one, stop the tracker and
+   start it again: the telemetry sequence carries on from its file.
+
 ## Configuration reference
 
 All settings are in `/etc/aprs_smartbeacon/config.conf`, plain `KEY=VALUE`:
